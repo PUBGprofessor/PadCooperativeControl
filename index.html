@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#111a20" />
+    <title>海图联动控制</title>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">N</span><div><strong>海图控制台</strong><small>Digital Nautical Chart</small></div></div>
+        <div class="connection"><span id="connection-dot" class="status-dot"></span><span id="connection-label">未连接</span></div>
+      </header>
+
+      <section class="workspace">
+        <section class="stream-panel" aria-label="UE 实时画面">
+          <div class="stream-frame"><div id="video-root" class="video-root"></div><div id="stream-placeholder" class="stream-placeholder"><span class="placeholder-icon" aria-hidden="true">◉</span><strong>等待大屏画面</strong><span>连接后将在此显示 UE 实时渲染</span></div><div id="stream-error" class="stream-error" role="status"></div></div>
+          <div class="stream-footer"><span id="stream-detail">Pixel Streaming · UE 5.8</span><button id="reconnect" class="icon-button" type="button" title="重新连接" aria-label="重新连接">↻</button></div>
+        </section>
+
+        <aside class="control-panel" aria-label="场景控制">
+          <div class="panel-heading"><div><span class="eyebrow">REMOTE CONTROL</span><h1>场景控制</h1></div><span class="authority">UE 状态源</span></div>
+          <div class="scene-row"><label for="scene-select">当前场景</label><select id="scene-select" disabled><option value="Earth">地球场景</option><option value="Test">测试场景</option></select></div>
+
+          <section class="control-section"><h2>视角移动</h2><div class="direction-grid">
+            <button class="direction-button" data-action="rotate" data-x="0" data-y="-0.15" aria-label="上旋转" title="向上旋转">↑</button>
+            <button class="direction-button" data-action="rotate" data-x="-0.15" data-y="0" aria-label="左旋转" title="向左旋转">←</button>
+            <button class="direction-button center-button" data-action="reset" aria-label="恢复初始视角" title="恢复初始视角">◎</button>
+            <button class="direction-button" data-action="rotate" data-x="0.15" data-y="0" aria-label="右旋转" title="向右旋转">→</button>
+            <button class="direction-button" data-action="rotate" data-x="0" data-y="0.15" aria-label="下旋转" title="向下旋转">↓</button>
+          </div></section>
+
+          <section class="control-section"><h2>平移与缩放</h2><div class="action-row">
+            <button class="action-button" data-action="pan" data-x="-0.12" data-y="0" title="向左平移">←<span>左移</span></button>
+            <button class="action-button" data-action="pan" data-x="0.12" data-y="0" title="向右平移">→<span>右移</span></button>
+            <button class="action-button" data-action="pan" data-x="0" data-y="-0.12" title="向上平移">↑<span>上移</span></button>
+            <button class="action-button" data-action="pan" data-x="0" data-y="0.12" title="向下平移">↓<span>下移</span></button>
+          </div><div class="zoom-row"><button id="zoom-out" class="zoom-button" type="button" aria-label="缩小">−</button><span>缩放</span><button id="zoom-in" class="zoom-button" type="button" aria-label="放大">＋</button></div></section>
+
+          <section class="state-section"><div class="state-heading"><h2>UE 当前状态</h2><span id="state-badge">待同步</span></div><dl><div><dt>地图</dt><dd id="state-scene">—</dd></div><div><dt>相机位置</dt><dd id="state-location">—</dd></div><div><dt>视野角</dt><dd id="state-fov">—</dd></div></dl></section>
+          <div id="operation-message" class="operation-message" role="status" aria-live="polite"></div>
+          <details class="connection-settings"><summary>连接设置</summary><label for="signalling-url">信令服务器地址</label><div class="url-row"><input id="signalling-url" type="url" autocomplete="url" spellcheck="false"/><button id="connect" type="button">连接</button></div></details>
+        </aside>
+      </section>
+      <footer class="page-footer"><span>DigitalNauticalChart</span><span id="client-mode">控制操作以 UE 实际回执为准</span></footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
