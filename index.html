@@ -15,6 +15,7 @@
 
       <section class="workspace">
         <section class="stream-panel" aria-label="UE 实时画面">
+          <!-- Pixel Streaming 会把视频放进 video-root；外层 stream-frame 同时接收鼠标和触摸手势。 -->
           <div id="stream-frame" class="stream-frame"><div id="video-root" class="video-root"></div><div id="stream-placeholder" class="stream-placeholder"><span class="placeholder-icon" aria-hidden="true">◉</span><strong>等待大屏画面</strong><span>连接后将在此显示 UE 实时渲染</span></div><div id="stream-error" class="stream-error" role="status"></div></div>
           <div class="stream-footer"><span id="stream-detail">Pixel Streaming · UE 5.8</span><button id="reconnect" class="icon-button" type="button" title="重新连接" aria-label="重新连接">↻</button></div>
         </section>
