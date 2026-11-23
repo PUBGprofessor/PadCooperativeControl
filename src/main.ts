@@ -4,7 +4,7 @@ import './style.css';
 
 // 这些类型描述 UE 回传给网页的权威状态，以及 Pixel Streaming 通道上的协议消息。
 type CameraState = { location: number[]; rotation: number[]; fov: number };
-type UEState = { sceneId: string; camera: CameraState };
+type UEState = { sceneId: string; viewId?: string; viewAvailable?: boolean; camera: CameraState };
 type UEReply = { version: 1; type: string; requestId?: string; success?: boolean; message?: string; state?: UEState; payload?: UEState };
 type Pending = { resolve: (reply: UEReply) => void; timer: number };
 type CameraCommand = 'camera.rotate' | 'camera.pan';
@@ -18,10 +18,12 @@ const placeholder = $('stream-placeholder');
 const errorBox = $('stream-error');
 const operationMessage = $('operation-message');
 const sceneSelect = $('scene-select') as HTMLSelectElement;
+const viewButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-view-id]')];
 const streamFrame = $('stream-frame');
 const pending = new Map<string, Pending>();
 let stream: PixelStreaming | undefined;
 let connected = false;
+let viewControlsAvailable = false;
 let lastMessageTimer = 0;
 
 // 正在发送的请求只允许一个；此队列把高频拖动/滚轮变化合并，等 UE 回执后继续发送。
@@ -109,10 +111,12 @@ function setStatus(label: string, kind: 'offline' | 'connecting' | 'online' | 'e
   statusLabel.textContent = label;
   statusDot.dataset.state = kind;
   connected = kind === 'online';
+  if (!connected) viewControlsAvailable = false;
   document.querySelectorAll<HTMLButtonElement>('[data-action], .zoom-button').forEach((button) => {
     button.disabled = !connected;
   });
   sceneSelect.disabled = !connected;
+  for (const button of viewButtons) button.disabled = !(connected && viewControlsAvailable);
   if (connected) {
     placeholder.classList.add('hidden');
     errorBox.textContent = '';
@@ -126,9 +130,23 @@ function showError(message: string) {
   errorBox.classList.add('visible');
 }
 
-// 网页不自行推算相机状态，只显示 UE 回传的场景、相机位置和视野角。
+// 网页不自行推算相机状态，只显示 UE 回传的场景、视图、相机位置和视野角。
+function updateViewSelection(viewId: string) {
+  // 视图按钮的选中状态只来自 UE 的 state.viewId；点击按钮时不提前改变界面。
+  for (const button of viewButtons) {
+    const selected = button.dataset.viewId === viewId;
+    button.dataset.selected = String(selected);
+    button.setAttribute('aria-pressed', String(selected));
+  }
+}
+
 function updateState(state: UEState) {
   $('state-scene').textContent = state.sceneId || '未知';
+  $('state-view').textContent = state.viewId || '未知';
+  updateViewSelection(state.viewId || '');
+  // 视图能力必须由 UE 明确声明；字段缺失或非 true 时保持关闭，避免误发不支持的命令。
+  viewControlsAvailable = state.viewAvailable === true;
+  for (const button of viewButtons) button.disabled = !(connected && viewControlsAvailable);
   $('state-location').textContent = state.camera?.location?.map((v) => Number(v).toFixed(0)).join(', ') ?? '—';
   $('state-fov').textContent = Number.isFinite(state.camera?.fov) ? `${state.camera.fov.toFixed(1)}°` : '—';
   $('state-badge').textContent = '已同步';
@@ -262,6 +280,12 @@ function sendStep(button: HTMLElement) {
 
 document.querySelectorAll<HTMLElement>('[data-action]').forEach((button) => button.addEventListener('click', () => sendStep(button)));
 sceneSelect.addEventListener('change', () => void send('scene.set', { sceneId: sceneSelect.value }));
+for (const button of viewButtons) {
+  button.addEventListener('click', () => {
+    const viewId = button.dataset.viewId;
+    if (viewId) void send('view.set', { viewId });
+  });
+}
 $('connect').addEventListener('click', connect);
 $('reconnect').addEventListener('click', () => {
   if (!stream) connect();

@@ -64,6 +64,9 @@ UE 使用 `8888`，Pad 使用 `80`；不要把 Pad 的信令地址误填为 stre
 - 鼠标滚轮或双指捏合：缩放。
 - “恢复初始视角”：请求 UE 恢复初始相机状态。
 - “当前场景”选择框：请求 UE 切换至项目允许的地图。
+- “地球 / 海温 / 盐度”数据视图按钮：向当前 UE 地图发送 `view.set` 显示模式请求；这不是地图切换。
+
+视图按钮有三个固定 ID：`Earth`、`SeaTemp`、`Salt`。UE 的状态还需提供布尔字段 `viewAvailable`，明确表示当前地图是否支持这些视图。只有已连接且最近一次 UE 状态中的 `viewAvailable` 为 `true` 时按钮才可用；字段缺失或为 `false` 时禁用。断线/重连期间会先禁用，等新的 `state.get` 状态回来后再决定是否开放。点击只发送请求，不会在网页本地提前标记选中；只有收到 UE 的 `state.viewId` 后才会更新按钮高亮。UE 返回失败时，高亮仍保持原来的实际视图，并在页面显示失败原因。
 
 屏幕坐标定义：`clientX` 向右增大，`clientY` 向下增大。网页把拖动距离按视频区域宽高换算成 `[-1, 1]` 的相对值，`deltaY` 保持屏幕坐标定义（向下为正）传给 UE；旋转的俯仰方向由 UE 控制适配层处理。双指平移使用双指中心点的移动量；双指间距变化触发缩放。
 
@@ -90,14 +93,32 @@ UE 使用 `8888`，Pad 使用 `80`；不要把 Pad 的信令地址误填为 stre
 | `camera.zoom` | 整数 `steps`，范围 `[-4,4]` 且非零 | 正数放大，负数缩小 |
 | `camera.reset` | 空对象 `{}` | 恢复 UE 记录的初始视角 |
 | `scene.set` | `sceneId` | 请求切换白名单里的地图 |
+| `view.set` | `viewId` 为 `Earth`、`SeaTemp` 或 `Salt` | 切换当前地图内的数据显示视图，不切换地图 |
 
-UE 是状态唯一来源。页面发送操作后不会自行假设相机已改变，而是等待 `command.result` 中的状态或 UE 广播的 `state.update`。页面重连后自动发送 `state.get`。如果 UE 在 5 秒内没有回执，网页显示“等待 UE 响应超时”。
+UE 是状态唯一来源。页面发送操作后不会自行假设相机或视图已改变，而是等待 `command.result` 中的状态或 UE 广播的 `state.update`。其中 `sceneId` 表示当前地图，`viewId` 表示该地图当前的数据视图，两者用途不同。页面重连后自动发送 `state.get`。如果 UE 在 5 秒内没有回执，网页显示“等待 UE 响应超时”。
+
+例如 UE 当前返回海温视图，且当前地图支持数据视图时，状态中应包含：
+
+```json
+{
+  "sceneId": "Earth",
+  "viewId": "SeaTemp",
+  "viewAvailable": true,
+  "camera": {
+    "location": [0, 0, 0],
+    "rotation": [0, 0, 0],
+    "fov": 90
+  }
+}
+```
+
+Pad 使用 `viewId` 选择并高亮“海温”按钮；它不会因此调用 `scene.set` 或切换到另一张 UE 地图。
 
 拖动和缩放可能产生很高频率的事件。页面只允许一个业务请求等待回执；等待期间的同类型相机变化会合并，完成后再发出，避免数据通道被大量小消息挤满。
 
 ## 代码入口
 
-- `index.html`：网页结构，包含视频容器、状态栏、场景选择、复位按钮和连接设置。
+- `index.html`：网页结构，包含视频容器、状态栏、地图选择、地球/海温/盐度视图按钮、复位按钮和连接设置。
 - `src/main.ts`：Pixel Streaming 初始化、消息协议、状态回执、相机/触摸手势处理。
 - `src/style.css`：Pad 与桌面网页样式。
 - `vite.config.ts`：开发和预览服务器监听地址及端口。
@@ -113,6 +134,7 @@ UE 是状态唯一来源。页面发送操作后不会自行假设相机已改�
 - **调整请求合并和超时**：`queueCamera`、`queueZoom`、`flushCameraQueue` 负责在上一条命令没有回执时合并操作；`send` 负责唯一 `requestId`、发送、等待响应和 5 秒超时。不要去掉 requestId 匹配，否则并发回执可能被误认为别的操作结果。
 - **修改默认信令服务地址**：`src/main.ts` 底部的 `defaultUrl` 由当前网页主机和 Player 端口 `80` 生成。只需连接另一台机器时，优先在页面“连接设置”填地址，或使用 `?ss=`，不要把某台电脑的固定 IP 写进源码。UE streamer 的 `8888` 与浏览器 Player 的 `80` 用途不同。
 - **修改页面标题、操作提示文字和控件**：结构和可见中文主要在 `index.html`。比如手势提示段落在 `.gesture-section`，状态文本有 `connection-label`、`state-badge` 等 id。修改后确认移动端不挤压或遮挡视频。
+- **增加或修改 UE 数据视图选项**：`index.html` 中的按钮使用 `data-view-id`；`src/main.ts` 会发送 `view.set`。每个 ID 必须与 UE 白名单完全一致；网页只根据 UE 返回的 `state.viewId` 设置按钮高亮，并且只在 UE 明确回传 `viewAvailable: true` 时启用这些按钮。
 - **修改颜色、间距、字体和移动端布局**：在 `src/style.css` 改样式；Pad 断点在 `max-width:700px`，横屏矮窗口规则在 `orientation:landscape` 媒体查询里。
 - **理解 UE 如何反馈状态**：`onReply` 负责 JSON 解析和 requestId 对应，`updateState` 只把 UE 返回的状态显示出来。真正的相机和场景数据在 UE 端；不要在网页上直接伪造“已同步”或自行保存一套权威视角。
 

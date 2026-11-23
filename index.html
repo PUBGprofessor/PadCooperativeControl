@@ -23,10 +23,12 @@
         <aside class="control-panel" aria-label="场景控制">
           <div class="panel-heading"><div><span class="eyebrow">REMOTE CONTROL</span><h1>场景控制</h1></div><span class="authority">UE 状态源</span></div>
           <div class="scene-row"><label for="scene-select">当前场景</label><select id="scene-select" disabled><option value="Earth">地球场景</option><option value="Test">测试场景</option></select></div>
+          <!-- 视图是同一张 UE 地图上的显示模式，不等于 scene.set 的地图切换。选中态由 UE state.viewId 回传决定。 -->
+          <section class="view-section" aria-label="地球数据视图"><h2>数据视图</h2><div class="view-buttons" role="group" aria-label="选择数据视图"><button type="button" class="view-button" data-view-id="Earth" aria-pressed="false" disabled>地球</button><button type="button" class="view-button" data-view-id="SeaTemp" aria-pressed="false" disabled>海温</button><button type="button" class="view-button" data-view-id="Salt" aria-pressed="false" disabled>盐度</button></div></section>
 
           <section class="control-section gesture-section"><h2>视角操作</h2><p class="gesture-hint">拖动画面旋转，右键拖动或双指拖动平移，滚轮或双指捏合缩放。</p><button class="reset-button" data-action="reset" type="button" aria-label="恢复初始视角" title="恢复初始视角">◎ <span>恢复初始视角</span></button></section>
 
-          <section class="state-section"><div class="state-heading"><h2>UE 当前状态</h2><span id="state-badge">待同步</span></div><dl><div><dt>地图</dt><dd id="state-scene">—</dd></div><div><dt>相机位置</dt><dd id="state-location">—</dd></div><div><dt>视野角</dt><dd id="state-fov">—</dd></div></dl></section>
+          <section class="state-section"><div class="state-heading"><h2>UE 当前状态</h2><span id="state-badge">待同步</span></div><dl><div><dt>地图</dt><dd id="state-scene">—</dd></div><div><dt>视图</dt><dd id="state-view">—</dd></div><div><dt>相机位置</dt><dd id="state-location">—</dd></div><div><dt>视野角</dt><dd id="state-fov">—</dd></div></dl></section>
           <div id="operation-message" class="operation-message" role="status" aria-live="polite"></div>
           <details class="connection-settings"><summary>连接设置</summary><label for="signalling-url">信令服务器地址</label><div class="url-row"><input id="signalling-url" type="url" autocomplete="url" spellcheck="false"/><button id="connect" type="button">连接</button></div></details>
         </aside>
