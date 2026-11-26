@@ -1,5 +1,7 @@
 // 使用 Epic 为 UE 5.8 发布的 Pixel Streaming 前端库：它负责 WebSocket 信令、WebRTC 视频和数据通道。
 import { Config, Flags, PixelStreaming, TextParameters } from '@epicgames-ps/lib-pixelstreamingfrontend-ue5.8';
+import { classifyTwoFingerGesture, gestureForRemainingPointer, type TwoFingerGestureMode } from './twoFingerGesture';
+import { createRequestId } from './requestId';
 import './style.css';
 
 // 这些类型描述 UE 回传给网页的权威状态，以及 Pixel Streaming 通道上的协议消息。
@@ -10,7 +12,7 @@ type Pending = { resolve: (reply: UEReply) => void; timer: number };
 type CameraCommand = 'camera.rotate' | 'camera.pan';
 type Point = { x: number; y: number };
 
-// 页面不依赖框架；通过固定 id 取得 HTML 控件，便于初学者从 index.html 找到对应元素。
+// 页面不依赖框架；通过固定 id 取得 HTML 控件，便于从 index.html 找到对应元素。
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const statusDot = $('connection-dot');
 const statusLabel = $('connection-label');
@@ -23,15 +25,40 @@ const streamFrame = $('stream-frame');
 const pending = new Map<string, Pending>();
 let stream: PixelStreaming | undefined;
 let connected = false;
+let dataChannelOpen = false;
+let stateRequestedForConnection = false;
+let stateSynchronizedForConnection = false;
+let stateRequestAttempts = 0;
+let stateQueryRetryTimer: number | undefined;
 let viewControlsAvailable = false;
 let lastMessageTimer = 0;
+const debugEnabled = new URLSearchParams(location.search).get('debug') === '1';
+let lastGestureDebugAt = 0;
+let lastSendDebugAt = 0;
+let lastPointerMoveDebugAt = 0;
+
+function debugLog(message: string, details?: unknown) {
+  if (debugEnabled) console.debug(`[pad-control] ${message}`, details ?? '');
+}
+
+function debugLogThrottled(message: string, details: unknown, lastLoggedAt: number) {
+  const now = Date.now();
+  if (debugEnabled && now - lastLoggedAt >= 250) {
+    debugLog(message, details);
+    return now;
+  }
+  return lastLoggedAt;
+}
 
 // 正在发送的请求只允许一个；此队列把高频拖动/滚轮变化合并，等 UE 回执后继续发送。
 let queuedCamera: { type: CameraCommand; deltaX: number; deltaY: number } | undefined;
 // Pointer Events 同时处理鼠标和触摸屏。双指手势需要保存当前指针位置。
 let activePointers = new Map<number, Point & { pointerType: string; button: number }>();
 let mouseGesture: 'rotate' | 'pan' | undefined;
-let pinchDistance = 0;
+let twoFingerMode: TwoFingerGestureMode = 'undecided';
+let pinchStartDistance = 0;
+let pinchZoomBaseline = 0;
+let pinchStartCenter: Point | undefined;
 let pinchCenter: Point | undefined;
 let wheelAccumulator = 0;
 let queuedZoom = 0;
@@ -42,7 +69,8 @@ function clamp(value: number, min = -1, max = 1) {
 }
 
 function queueCamera(type: CameraCommand, deltaX: number, deltaY: number) {
-  if (!connected || !stream) return;
+  if (!connected || !dataChannelOpen || !stream) return;
+  lastGestureDebugAt = debugLogThrottled('camera gesture queued', { type, deltaX, deltaY }, lastGestureDebugAt);
   const current = queuedCamera;
   // 连续相同类型的拖动量相加；如果用户在等待回执时切换旋转/平移模式，保留最新模式的手势。
   if (current && current.type === type) {
@@ -60,7 +88,7 @@ function queueCamera(type: CameraCommand, deltaX: number, deltaY: number) {
 
 // 把多个缩放步数合并，避免快速滚轮/捏合造成大量重复网络请求。
 function queueZoom(steps: number) {
-  if (!connected || !stream) return;
+  if (!connected || !dataChannelOpen || !stream) return;
   queuedZoom = clamp(queuedZoom + steps, -4, 4);
   void flushCameraQueue();
 }
@@ -106,17 +134,81 @@ function pairMetrics() {
   };
 }
 
+function resetTwoFingerGesture() {
+  twoFingerMode = 'undecided';
+  pinchStartDistance = 0;
+  pinchZoomBaseline = 0;
+  pinchStartCenter = undefined;
+  pinchCenter = undefined;
+}
+
+function beginTwoFingerGesture() {
+  resetTwoFingerGesture();
+  const metrics = pairMetrics();
+  if (!metrics) return;
+  pinchStartDistance = metrics.distance;
+  pinchZoomBaseline = metrics.distance;
+  pinchStartCenter = metrics.center;
+  pinchCenter = metrics.center;
+}
+
+function clearPendingRequests(message: string) {
+  for (const [requestId, request] of pending) {
+    window.clearTimeout(request.timer);
+    pending.delete(requestId);
+    request.resolve({ version: 1, type: 'timeout', requestId, success: false, message });
+  }
+}
+
+function clearStateQueryRetry() {
+  if (stateQueryRetryTimer !== undefined) {
+    window.clearTimeout(stateQueryRetryTimer);
+    stateQueryRetryTimer = undefined;
+  }
+}
+
+function resetGestureInput() {
+  // 断连时丢弃尚未发送的拖动和触点，不能把旧手势带到重新连接后的新画面。
+  for (const pointerId of activePointers.keys()) {
+    try {
+      if (streamFrame.hasPointerCapture(pointerId)) streamFrame.releasePointerCapture(pointerId);
+    } catch {
+      // 浏览器可能已自动释放指针捕获；下面仍会清空本地手势状态。
+    }
+  }
+  activePointers.clear();
+  mouseGesture = undefined;
+  queuedCamera = undefined;
+  queuedZoom = 0;
+  wheelAccumulator = 0;
+  resetTwoFingerGesture();
+}
+
+function updateControlAvailability() {
+  const controlsReady = connected && dataChannelOpen;
+  document.querySelectorAll<HTMLButtonElement>('[data-action], .zoom-button').forEach((button) => {
+    button.disabled = !controlsReady;
+  });
+  sceneSelect.disabled = !controlsReady;
+  for (const button of viewButtons) button.disabled = !(controlsReady && viewControlsAvailable);
+}
+
 // 连接状态统一控制交互按钮是否可用，并在连接后移除等待画面的占位层。
 function setStatus(label: string, kind: 'offline' | 'connecting' | 'online' | 'error') {
   statusLabel.textContent = label;
   statusDot.dataset.state = kind;
   connected = kind === 'online';
-  if (!connected) viewControlsAvailable = false;
-  document.querySelectorAll<HTMLButtonElement>('[data-action], .zoom-button').forEach((button) => {
-    button.disabled = !connected;
-  });
-  sceneSelect.disabled = !connected;
-  for (const button of viewButtons) button.disabled = !(connected && viewControlsAvailable);
+  if (!connected) {
+    clearPendingRequests('连接已断开，操作未确认');
+    clearStateQueryRetry();
+    resetGestureInput();
+    dataChannelOpen = false;
+    stateRequestedForConnection = false;
+    stateSynchronizedForConnection = false;
+    stateRequestAttempts = 0;
+    viewControlsAvailable = false;
+  }
+  updateControlAvailability();
   if (connected) {
     placeholder.classList.add('hidden');
     errorBox.textContent = '';
@@ -141,12 +233,21 @@ function updateViewSelection(viewId: string) {
 }
 
 function updateState(state: UEState) {
+  stateSynchronizedForConnection = true;
+  stateRequestedForConnection = false;
+  stateRequestAttempts = 0;
+  clearStateQueryRetry();
+  debugLog('UE state received', {
+    sceneId: state.sceneId,
+    viewId: state.viewId,
+    viewAvailable: state.viewAvailable,
+  });
   $('state-scene').textContent = state.sceneId || '未知';
   $('state-view').textContent = state.viewId || '未知';
   updateViewSelection(state.viewId || '');
   // 视图能力必须由 UE 明确声明；字段缺失或非 true 时保持关闭，避免误发不支持的命令。
   viewControlsAvailable = state.viewAvailable === true;
-  for (const button of viewButtons) button.disabled = !(connected && viewControlsAvailable);
+  updateControlAvailability();
   $('state-location').textContent = state.camera?.location?.map((v) => Number(v).toFixed(0)).join(', ') ?? '—';
   $('state-fov').textContent = Number.isFinite(state.camera?.fov) ? `${state.camera.fov.toFixed(1)}°` : '—';
   $('state-badge').textContent = '已同步';
@@ -160,9 +261,15 @@ function onReply(raw: string) {
   try {
     reply = JSON.parse(raw) as UEReply;
   } catch {
+    debugLog('unparseable pad-control response', raw);
     showError('UE 返回了无法识别的消息');
     return;
   }
+  debugLog('pad-control response', {
+    type: reply.type,
+    requestId: reply.requestId,
+    success: reply.success,
+  });
   const request = reply.requestId ? pending.get(reply.requestId) : undefined;
   if (request && reply.requestId) {
     window.clearTimeout(request.timer);
@@ -207,14 +314,61 @@ function connect() {
     config.setFlagEnabled(Flags.KeyboardInput, false);
     config.setFlagEnabled(Flags.TouchInput, false);
     stream = new PixelStreaming(config, { videoElementParent: $('video-root') });
-    stream.addEventListener('webRtcConnecting', () => setStatus('正在连接', 'connecting'));
+    stream.addEventListener('webRtcConnecting', () => {
+      setStatus('正在连接', 'connecting');
+      debugLog('WebRTC connecting');
+    });
     stream.addEventListener('webRtcConnected', () => {
       setStatus('已连接', 'online');
-      // 新连接或重连后重新向 UE 查询，不能使用浏览器保留的旧状态。
-      void send('state.get', {});
+      debugLog('WebRTC connected', { dataChannelOpen });
+      requestConnectionState();
     });
-    stream.addEventListener('webRtcFailed', () => { setStatus('连接失败', 'error'); showError('WebRTC 建连失败，请检查大屏服务和网络后重试'); });
-    stream.addEventListener('webRtcDisconnected', () => { setStatus('连接中断', 'offline'); showError('与大屏的连接已断开'); });
+    stream.addEventListener('dataChannelOpen', ({ data }) => {
+      debugLog('Pixel Streaming data channel open', { label: data.label });
+      if (data.label !== 'recv-datachannel') {
+        dataChannelOpen = true;
+        updateControlAvailability();
+        requestConnectionState();
+      }
+    });
+    stream.addEventListener('dataChannelClose', ({ data }) => {
+      debugLog('Pixel Streaming data channel closed', { label: data.label });
+      if (data.label !== 'recv-datachannel') {
+        clearPendingRequests('数据通道已关闭，操作未确认');
+        clearStateQueryRetry();
+        resetGestureInput();
+        dataChannelOpen = false;
+        stateRequestedForConnection = false;
+        stateSynchronizedForConnection = false;
+        stateRequestAttempts = 0;
+        viewControlsAvailable = false;
+        updateControlAvailability();
+      }
+    });
+    stream.addEventListener('dataChannelError', ({ data }) => {
+      debugLog('Pixel Streaming data channel error', { label: data.label });
+      if (data.label !== 'recv-datachannel') {
+        clearPendingRequests('数据通道异常，操作未确认');
+        clearStateQueryRetry();
+        resetGestureInput();
+        dataChannelOpen = false;
+        stateRequestedForConnection = false;
+        stateSynchronizedForConnection = false;
+        stateRequestAttempts = 0;
+        viewControlsAvailable = false;
+        updateControlAvailability();
+      }
+    });
+    stream.addEventListener('webRtcFailed', () => {
+      setStatus('连接失败', 'error');
+      debugLog('WebRTC failed');
+      showError('WebRTC 建连失败，请检查大屏服务和网络后重试');
+    });
+    stream.addEventListener('webRtcDisconnected', () => {
+      setStatus('连接中断', 'offline');
+      debugLog('WebRTC disconnected');
+      showError('与大屏的连接已断开');
+    });
     stream.addResponseEventListener('pad-control', onReply);
   }
   stream.config.setTextSetting(TextParameters.SignallingServerUrl, url);
@@ -228,9 +382,28 @@ function connect() {
   }
 }
 
+function requestConnectionState() {
+  if (!connected || !dataChannelOpen || stateRequestedForConnection || stateSynchronizedForConnection || stateRequestAttempts >= 3) return;
+  // PixelStreaming 0.1.5 会在数据通道未开放时让 emitUIInteraction 返回 false。
+  // 等待 dataChannelOpen 后查询，避免视频已连上但 UE 状态和视图能力未同步。
+  stateRequestedForConnection = true;
+  stateRequestAttempts += 1;
+  debugLog('requesting UE state after data channel opened');
+  void send('state.get', {}).then(() => {
+    stateRequestedForConnection = false;
+    if (stateSynchronizedForConnection || !connected || !dataChannelOpen || stateRequestAttempts >= 3) return;
+    // 状态请求发送失败或 UE 没有回执时最多重试两次，保留 viewAvailable 的权威门控。
+    clearStateQueryRetry();
+    stateQueryRetryTimer = window.setTimeout(() => {
+      stateQueryRetryTimer = undefined;
+      requestConnectionState();
+    }, 500);
+  });
+}
+
 // 发送一条带唯一 requestId 的协议请求。成功/失败结果必须由 UE 回传；没有回执会在 5 秒后提示超时。
 async function send(type: string, payload: Record<string, unknown>) {
-  if (!connected || !stream) return;
+  if (!connected || !dataChannelOpen || !stream) return;
   if (pending.size > 0) {
     // 相机操作是高频相对变化，合并排队；复位/切图等离散操作则提示用户等待当前请求。
     if ((type === 'camera.rotate' || type === 'camera.pan') && typeof payload.deltaX === 'number' && typeof payload.deltaY === 'number') {
@@ -245,7 +418,16 @@ async function send(type: string, payload: Record<string, unknown>) {
     operationMessage.dataset.error = 'true';
     return;
   }
-  const requestId = crypto.randomUUID();
+  let requestId: string;
+  try {
+    requestId = createRequestId();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    debugLog('requestId generation failed', message);
+    operationMessage.textContent = '无法生成请求编号，请检查浏览器加密 API';
+    operationMessage.dataset.error = 'true';
+    return;
+  }
   const request = new Promise<UEReply>((resolve) => {
     const timer = window.setTimeout(() => {
       pending.delete(requestId);
@@ -254,6 +436,11 @@ async function send(type: string, payload: Record<string, unknown>) {
     pending.set(requestId, { resolve, timer });
   });
   const sent = stream.emitUIInteraction({ version: 1, type, requestId, payload });
+  if (type === 'state.get' || !sent) {
+    debugLog('UI interaction sent', { type, requestId, sent });
+  } else {
+    lastSendDebugAt = debugLogThrottled('UI interaction sent', { type, requestId, sent }, lastSendDebugAt);
+  }
   if (!sent) {
     const waiting = pending.get(requestId);
     if (waiting) window.clearTimeout(waiting.timer);
@@ -303,49 +490,94 @@ setStatus('未连接', 'offline');
 
 function endPointer(pointerId: number) {
   // 触点抬起或浏览器取消手势时删除对应 pointer；少于两指后清空捏合基准，防止下一次手势沿用旧数据。
-  activePointers.delete(pointerId);
-  if (activePointers.size < 2) {
-    pinchDistance = 0;
-    pinchCenter = undefined;
+  if (!activePointers.delete(pointerId)) return;
+  debugLog('pointer ended', { pointerId, activePointers: activePointers.size });
+  if (activePointers.size >= 2) {
+    mouseGesture = 'pan';
+    beginTwoFingerGesture();
+  } else {
+    resetTwoFingerGesture();
+    const remaining = activePointers.values().next().value as (Point & { pointerType: string; button: number }) | undefined;
+    mouseGesture = gestureForRemainingPointer(remaining);
   }
-  if (activePointers.size === 0) mouseGesture = undefined;
 }
 
 // 保留浏览器默认右键菜单会打断“右键拖动平移”，因此只在视频区域内取消菜单。
 streamFrame.addEventListener('contextmenu', (event) => event.preventDefault());
 streamFrame.addEventListener('pointerdown', (event) => {
-  if (!connected || (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2)) return;
+  if (!connected || !dataChannelOpen || (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2)) return;
   event.preventDefault();
-  streamFrame.setPointerCapture(event.pointerId);
+  try {
+    streamFrame.setPointerCapture(event.pointerId);
+    debugLog('pointer captured', { pointerId: event.pointerId, pointerType: event.pointerType });
+  } catch (error) {
+    debugLog('pointer capture failed', {
+      pointerId: event.pointerId,
+      pointerType: event.pointerType,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY, pointerType: event.pointerType, button: event.button });
+  debugLog('pointer down', {
+    pointerId: event.pointerId,
+    pointerType: event.pointerType,
+    button: event.button,
+    activePointers: activePointers.size,
+  });
   if (event.pointerType === 'mouse') mouseGesture = event.button === 2 ? 'pan' : 'rotate';
   if (activePointers.size >= 2) {
     mouseGesture = 'pan';
-    const metrics = pairMetrics();
-    pinchDistance = metrics?.distance ?? 0;
-    pinchCenter = metrics?.center;
+    if (activePointers.size === 2) beginTwoFingerGesture();
   }
 });
 
 streamFrame.addEventListener('pointermove', (event) => {
+  lastPointerMoveDebugAt = debugLogThrottled('pointer move', {
+    pointerId: event.pointerId,
+    pointerType: event.pointerType,
+    clientX: Math.round(event.clientX),
+    clientY: Math.round(event.clientY),
+    tracked: activePointers.has(event.pointerId),
+    connected,
+  }, lastPointerMoveDebugAt);
   const previous = activePointers.get(event.pointerId);
-  if (!previous || !connected) return;
+  if (!previous || !connected || !dataChannelOpen) return;
   event.preventDefault();
-  const oldMetrics = pairMetrics();
   activePointers.set(event.pointerId, { ...previous, x: event.clientX, y: event.clientY });
   const rect = streamFrame.getBoundingClientRect();
   const currentMetrics = pairMetrics();
-  if (event.pointerType === 'touch' && oldMetrics && currentMetrics && activePointers.size >= 2) {
-    // 双指间距变化用于缩放，双指中心移动用于平移。
-    const distanceDelta = currentMetrics.distance - oldMetrics.distance;
-    if (Math.abs(distanceDelta) >= 3) {
-      // 两指间距增大表示捏开，转换为正缩放步；UE 收到后会缩小视野角完成放大。
-      queueZoom(distanceDelta > 0 ? 1 : -1);
-    } else if (pinchCenter) {
-      queueCamera('camera.pan', gestureDelta(currentMetrics.center.x - pinchCenter.x, rect.width), gestureDelta(currentMetrics.center.y - pinchCenter.y, rect.height));
+  if (previous.pointerType === 'touch' && currentMetrics && activePointers.size >= 2) {
+    const startCenter = pinchStartCenter;
+    if (!startCenter) return;
+    const previousMode = twoFingerMode;
+    twoFingerMode = classifyTwoFingerGesture(
+      twoFingerMode,
+      pinchStartDistance,
+      currentMetrics.distance,
+      startCenter,
+      currentMetrics.center,
+    );
+    if (twoFingerMode !== previousMode) {
+      debugLog('two-finger gesture classified', {
+        mode: twoFingerMode,
+        distanceDelta: currentMetrics.distance - pinchStartDistance,
+        centerDelta: Math.hypot(currentMetrics.center.x - startCenter.x, currentMetrics.center.y - startCenter.y),
+      });
     }
-    pinchDistance = currentMetrics.distance;
-    pinchCenter = currentMetrics.center;
+    if (twoFingerMode === 'zoom') {
+      // 双指间距达到一档阈值才缩放，避免自然抖动频繁触发；捏合方向与缩放步保持一致。
+      const stepPixels = Math.max(18, pinchStartDistance * 0.12);
+      let distanceDelta = currentMetrics.distance - pinchZoomBaseline;
+      while (Math.abs(distanceDelta) >= stepPixels) {
+        const step = distanceDelta > 0 ? 1 : -1;
+        queueZoom(step);
+        pinchZoomBaseline += step * stepPixels;
+        distanceDelta = currentMetrics.distance - pinchZoomBaseline;
+      }
+    } else if (twoFingerMode === 'pan' && pinchCenter) {
+      queueCamera('camera.pan', gestureDelta(currentMetrics.center.x - pinchCenter.x, rect.width), gestureDelta(currentMetrics.center.y - pinchCenter.y, rect.height));
+      pinchCenter = currentMetrics.center;
+    }
     return;
   }
   const deltaX = gestureDelta(event.clientX - previous.x, rect.width);
@@ -355,12 +587,21 @@ streamFrame.addEventListener('pointermove', (event) => {
   queueCamera(mouseGesture === 'pan' ? 'camera.pan' : 'camera.rotate', deltaX, deltaY);
 });
 
-for (const eventName of ['pointerup', 'pointercancel']) {
-  streamFrame.addEventListener(eventName, (event) => endPointer((event as PointerEvent).pointerId));
+for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  streamFrame.addEventListener(eventName, (event) => {
+    const pointerEvent = event as PointerEvent;
+    if (!activePointers.has(pointerEvent.pointerId)) return;
+    debugLog(eventName, {
+      pointerId: pointerEvent.pointerId,
+      pointerType: pointerEvent.pointerType,
+      activePointers: activePointers.size,
+    });
+    endPointer(pointerEvent.pointerId);
+  });
 }
 
 streamFrame.addEventListener('wheel', (event) => {
-  if (!connected) return;
+  if (!connected || !dataChannelOpen) return;
   event.preventDefault();
   wheelAccumulator += event.deltaY;
   while (Math.abs(wheelAccumulator) >= 80) {
