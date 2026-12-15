@@ -2,7 +2,7 @@
 import { Config, Flags, PixelStreaming, TextParameters } from '@epicgames-ps/lib-pixelstreamingfrontend-ue5.8';
 import { classifyTwoFingerGesture, gestureForRemainingPointer, type TwoFingerGestureMode } from './twoFingerGesture';
 import { createRequestId } from './requestId';
-import './style.css';
+import { initControlDrawer } from './controlDrawer';
 
 // 这些类型描述 UE 回传给网页的权威状态，以及 Pixel Streaming 通道上的协议消息。
 type CameraState = { location: number[]; rotation: number[]; fov: number };
@@ -83,6 +83,7 @@ function queueCamera(type: CameraCommand, deltaX: number, deltaY: number) {
     queuedCamera = { type, deltaX: clamp(deltaX), deltaY: clamp(deltaY) };
     return;
   }
+  // 调用 flushCameraQueue 尝试发送
   void flushCameraQueue();
 }
 
@@ -108,6 +109,7 @@ async function flushCameraQueue() {
   if (!queuedCamera) return;
   const command = queuedCamera;
   queuedCamera = undefined;
+  // 最终调用 send 
   await send(command.type, { deltaX: command.deltaX, deltaY: command.deltaY });
   if (queuedCamera || queuedZoom !== 0) void flushCameraQueue();
 }
@@ -313,7 +315,11 @@ function connect() {
     config.setFlagEnabled(Flags.MouseInput, false);
     config.setFlagEnabled(Flags.KeyboardInput, false);
     config.setFlagEnabled(Flags.TouchInput, false);
+
+    // 创建视频播放实例，并指定将 Pixel Streaming 创建和管理的视频元素放到 HTML 中 ID 为 video-root 的容器内
     stream = new PixelStreaming(config, { videoElementParent: $('video-root') });
+
+    // 注册了多个 Pixel Streaming 事件
     stream.addEventListener('webRtcConnecting', () => {
       setStatus('正在连接', 'connecting');
       debugLog('WebRTC connecting');
@@ -371,10 +377,12 @@ function connect() {
     });
     stream.addResponseEventListener('pad-control', onReply);
   }
+  // 设置了信令服务器地址
   stream.config.setTextSetting(TextParameters.SignallingServerUrl, url);
   setStatus('正在连接', 'connecting');
   errorBox.textContent = '';
   try {
+    // 建立 WebSocket 信令连接，之后 Pixel Streaming 库会自动发起 WebRTC 建连。
     stream.connect();
   } catch (error) {
     setStatus('连接失败', 'error');
@@ -420,6 +428,7 @@ async function send(type: string, payload: Record<string, unknown>) {
   }
   let requestId: string;
   try {
+    // requestId 用于匹配 UE 回执；每条请求必须唯一，避免 UE 回执被误判为旧请求。
     requestId = createRequestId();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -435,7 +444,10 @@ async function send(type: string, payload: Record<string, unknown>) {
     }, 5000);
     pending.set(requestId, { resolve, timer });
   });
+  
+  // 这个函数就是前端将自定义业务指令交给 Pixel Streaming 库的接口。Pixel Streaming 库负责将它发送到 UE 端。
   const sent = stream.emitUIInteraction({ version: 1, type, requestId, payload });
+  
   if (type === 'state.get' || !sent) {
     debugLog('UI interaction sent', { type, requestId, sent });
   } else {
@@ -465,6 +477,7 @@ function sendStep(button: HTMLElement) {
   }
 }
 
+initControlDrawer();
 document.querySelectorAll<HTMLElement>('[data-action]').forEach((button) => button.addEventListener('click', () => sendStep(button)));
 sceneSelect.addEventListener('change', () => void send('scene.set', { sceneId: sceneSelect.value }));
 for (const button of viewButtons) {
@@ -547,6 +560,7 @@ streamFrame.addEventListener('pointermove', (event) => {
   const rect = streamFrame.getBoundingClientRect();
   const currentMetrics = pairMetrics();
   if (previous.pointerType === 'touch' && currentMetrics && activePointers.size >= 2) {
+    // 双指手势识别
     const startCenter = pinchStartCenter;
     if (!startCenter) return;
     const previousMode = twoFingerMode;
@@ -575,15 +589,19 @@ streamFrame.addEventListener('pointermove', (event) => {
         distanceDelta = currentMetrics.distance - pinchZoomBaseline;
       }
     } else if (twoFingerMode === 'pan' && pinchCenter) {
+      // 双指平移
       queueCamera('camera.pan', gestureDelta(currentMetrics.center.x - pinchCenter.x, rect.width), gestureDelta(currentMetrics.center.y - pinchCenter.y, rect.height));
       pinchCenter = currentMetrics.center;
     }
     return;
   }
+  // 跳过了前面的双指识别，则判断为单指手势
   const deltaX = gestureDelta(event.clientX - previous.x, rect.width);
   // 鼠标左键或单指发送旋转；右键发送平移。deltaY 是屏幕方向的原始变化量。
   const deltaY = gestureDelta(event.clientY - previous.y, rect.height);
+  // 如果鼠标或单指没有移动，则不发送命令，避免 UE 端收到无效操作。
   if (!deltaX && !deltaY) return;
+  // 鼠标或单指手势发送旋转或平移命令
   queueCamera(mouseGesture === 'pan' ? 'camera.pan' : 'camera.rotate', deltaX, deltaY);
 });
 

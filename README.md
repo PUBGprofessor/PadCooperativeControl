@@ -28,6 +28,8 @@ The default player/signalling address is derived from the page hostname and port
 
 ## Controls
 
+The video fills the browser viewport and crops equally on opposite sides when aspect ratios differ. Tap the arrow on the right edge or drag it left to open the translucent controls. Drag it back, use the close button, or press `Esc` to hide the controls. The video stays the same size throughout.
+
 The page sends protocol v1 requests over Pixel Streaming `emitUIInteraction`. The UE stream's video surface is the control surface: left-button/one-finger drag rotates, right-button/two-finger drag pans, and mouse wheel/two-finger pinch zooms. Requests are merged while a previous request is in flight. The page disables Pixel Streaming's raw mouse, keyboard, and touch pass-through so only these explicit gestures send business commands. UI state is updated from UE responses; reconnect triggers `state.get` after WebRTC connects.
 
 The page does not implement user authentication or a control lease. Keep signalling and page hosting limited to the company LAN until UE-side control authorization is in place.

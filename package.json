@@ -10,7 +10,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@epicgames-ps/lib-pixelstreamingfrontend-ue5.8": "0.1.5"
+    "@epicgames-ps/lib-pixelstreamingfrontend-ue5.8": "0.1.5",
+    "lucide": "^1.91.0"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

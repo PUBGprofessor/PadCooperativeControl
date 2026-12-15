@@ -3,37 +3,78 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#111a20" />
+    <meta name="theme-color" content="#10191d" />
+    <link rel="stylesheet" href="/src/style.css" />
     <title>海图联动控制</title>
   </head>
   <body>
     <main class="shell">
-      <header class="topbar">
-        <div class="brand"><span class="brand-mark" aria-hidden="true">N</span><div><strong>海图控制台</strong><small>Digital Nautical Chart</small></div></div>
-        <div class="connection"><span id="connection-dot" class="status-dot"></span><span id="connection-label">未连接</span></div>
-      </header>
-
-      <section class="workspace">
-        <section class="stream-panel" aria-label="UE 实时画面">
-          <!-- Pixel Streaming 会把视频放进 video-root；外层 stream-frame 同时接收鼠标和触摸手势。 -->
-          <div id="stream-frame" class="stream-frame"><div id="video-root" class="video-root"></div><div id="stream-placeholder" class="stream-placeholder"><span class="placeholder-icon" aria-hidden="true">◉</span><strong>等待大屏画面</strong><span>连接后将在此显示 UE 实时渲染</span></div><div id="stream-error" class="stream-error" role="status"></div></div>
-          <div class="stream-footer"><span id="stream-detail">Pixel Streaming · UE 5.8</span><button id="reconnect" class="icon-button" type="button" title="重新连接" aria-label="重新连接">↻</button></div>
-        </section>
-
-        <aside class="control-panel" aria-label="场景控制">
-          <div class="panel-heading"><div><span class="eyebrow">REMOTE CONTROL</span><h1>场景控制</h1></div><span class="authority">UE 状态源</span></div>
-          <div class="scene-row"><label for="scene-select">当前场景</label><select id="scene-select" disabled><option value="Earth">地球场景</option><option value="Test">测试场景</option></select></div>
-          <!-- 视图是同一张 UE 地图上的显示模式，不等于 scene.set 的地图切换。选中态由 UE state.viewId 回传决定。 -->
-          <section class="view-section" aria-label="地球数据视图"><h2>数据视图</h2><div class="view-buttons" role="group" aria-label="选择数据视图"><button type="button" class="view-button" data-view-id="Earth" aria-pressed="false" disabled>地球</button><button type="button" class="view-button" data-view-id="SeaTemp" aria-pressed="false" disabled>海温</button><button type="button" class="view-button" data-view-id="Salt" aria-pressed="false" disabled>盐度</button></div></section>
-
-          <section class="control-section gesture-section"><h2>视角操作</h2><p class="gesture-hint">拖动画面旋转，右键拖动或双指拖动平移，滚轮或双指捏合缩放。</p><button class="reset-button" data-action="reset" type="button" aria-label="恢复初始视角" title="恢复初始视角">◎ <span>恢复初始视角</span></button></section>
-
-          <section class="state-section"><div class="state-heading"><h2>UE 当前状态</h2><span id="state-badge">待同步</span></div><dl><div><dt>地图</dt><dd id="state-scene">—</dd></div><div><dt>视图</dt><dd id="state-view">—</dd></div><div><dt>相机位置</dt><dd id="state-location">—</dd></div><div><dt>视野角</dt><dd id="state-fov">—</dd></div></dl></section>
-          <div id="operation-message" class="operation-message" role="status" aria-live="polite"></div>
-          <details class="connection-settings"><summary>连接设置</summary><label for="signalling-url">信令服务器地址</label><div class="url-row"><input id="signalling-url" type="url" autocomplete="url" spellcheck="false"/><button id="connect" type="button">连接</button></div></details>
-        </aside>
+      <!-- 抽屉和等待画面独立于手势区域，操作控件不会触发相机手势。 -->
+      <section id="stream-frame" class="stream-frame" aria-label="UE 实时画面">
+        <div id="video-root" class="video-root"></div>
       </section>
-      <footer class="page-footer"><span>DigitalNauticalChart</span><span id="client-mode">控制操作以 UE 实际回执为准</span></footer>
+      <div id="stream-placeholder" class="stream-placeholder">
+        <div class="brand"><i data-lucide="compass"></i><div><strong>海图控制台</strong><small>Digital Nautical Chart</small></div></div>
+        <div class="standby">
+          <i data-lucide="radar"></i>
+          <strong>等待大屏画面</strong>
+          <span id="stream-detail">Pixel Streaming · UE 5.8</span>
+          <button id="open-settings" type="button" aria-controls="control-panel"><i data-lucide="settings-2"></i>连接设置</button>
+        </div>
+      </div>
+
+      <div class="drawer" id="drawer">
+        <button id="drawer-handle" class="drawer-handle" type="button" aria-controls="control-panel" aria-expanded="false" aria-label="展开控制栏" title="展开控制栏">
+          <i data-lucide="chevron-left"></i>
+        </button>
+        <aside id="control-panel" class="control-panel" aria-label="场景控制" inert>
+          <header class="panel-heading">
+            <i data-lucide="sliders-horizontal"></i><h1>场景控制</h1>
+            <button id="drawer-close" class="icon-button" type="button" title="关闭控制栏" aria-label="关闭控制栏"><i data-lucide="x"></i></button>
+          </header>
+          <div class="connection">
+            <span id="connection-dot" class="status-dot"></span><span id="connection-label" role="status">未连接</span>
+            <button id="reconnect" class="icon-button" type="button" title="重新连接" aria-label="重新连接"><i data-lucide="refresh-cw"></i></button>
+          </div>
+          <details id="connection-settings" class="connection-settings">
+            <summary>连接设置</summary>
+            <label for="signalling-url">信令服务器地址</label>
+            <div class="url-row">
+              <input id="signalling-url" type="url" autocomplete="url" spellcheck="false" />
+              <button id="connect" type="button">连接</button>
+            </div>
+          </details>
+          <div class="scene-row">
+            <label for="scene-select">当前场景</label>
+            <select id="scene-select" disabled><option value="Earth">地球场景</option><option value="Test">测试场景</option></select>
+          </div>
+          <!-- 视图是同一张 UE 地图上的显示模式，选中态由 UE state.viewId 回传决定。 -->
+          <section class="view-section" aria-label="地球数据视图">
+            <h2>数据视图</h2>
+            <div class="view-buttons" role="group" aria-label="选择数据视图">
+              <button type="button" class="view-button" data-view-id="Earth" aria-pressed="false" disabled>地球</button>
+              <button type="button" class="view-button" data-view-id="SeaTemp" aria-pressed="false" disabled>海温</button>
+              <button type="button" class="view-button" data-view-id="Salt" aria-pressed="false" disabled>盐度</button>
+            </div>
+          </section>
+          <section class="gesture-section">
+            <h2>视角操作</h2>
+            <p class="gesture-hint">拖动画面旋转，右键拖动或双指拖动平移，滚轮或双指捏合缩放。</p>
+            <button class="reset-button" data-action="reset" type="button"><i data-lucide="rotate-ccw"></i>恢复初始视角</button>
+          </section>
+          <section class="state-section">
+            <div class="state-heading"><h2>UE 当前状态</h2><span id="state-badge">待同步</span></div>
+            <dl>
+              <div><dt>地图</dt><dd id="state-scene">—</dd></div>
+              <div><dt>视图</dt><dd id="state-view">—</dd></div>
+              <div><dt>相机位置</dt><dd id="state-location">—</dd></div>
+              <div><dt>视野角</dt><dd id="state-fov">—</dd></div>
+            </dl>
+          </section>
+          <div id="operation-message" class="operation-message" role="status" aria-live="polite"></div>
+        </aside>
+        <div id="stream-error" class="stream-error" role="status"></div>
+      </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
