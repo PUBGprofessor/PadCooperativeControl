@@ -64,6 +64,7 @@ UE 使用 `8888`，Pad 使用 `80`；不要把 Pad 的信令地址误填为 stre
 点按屏幕右侧的箭头或握住箭头向左拖动，可展开半透明控制栏。向右拖回、点击关闭按钮或按 `Esc` 即可收起。展开和收起控制栏时，视频尺寸保持不变。
 
 - 鼠标左键拖动或单指拖动视频：旋转视角。
+- 鼠标左键或单指快速双击地球：将命中区域转到画面中心并放大。后续拖动始终绕地心旋转，原命中点随地表移开。忽略视频黑边；点击天空不会改变相机。
 - 鼠标右键拖动或双指拖动视频：平移视角。
 - 鼠标滚轮或双指捏合：缩放。
 - “恢复初始视角”：请求 UE 恢复初始相机状态。
@@ -95,6 +96,7 @@ UE 使用 `8888`，Pad 使用 `80`；不要把 Pad 的信令地址误填为 stre
 | `camera.rotate` | `deltaX`、`deltaY`，各在 `[-1,1]` | 按相对拖动量旋转 |
 | `camera.pan` | `deltaX`、`deltaY`，各在 `[-1,1]` | 按相对拖动量平移 |
 | `camera.zoom` | 整数 `steps`，范围 `[-4,4]` 且非零 | 正数放大，负数缩小 |
+| `camera.focus` | 数字 `u`、`v`，各在 `[0,1]` | 完整视频左上角为原点，点选放大 |
 | `camera.reset` | 空对象 `{}` | 恢复 UE 记录的初始视角 |
 | `scene.set` | `sceneId` | 请求切换白名单里的地图 |
 | `view.set` | `viewId` 为 `Earth`、`SeaTemp` 或 `Salt` | 切换当前地图内的数据显示视图，不切换地图 |
@@ -124,6 +126,7 @@ Pad 使用 `viewId` 选择并高亮“海温”按钮；它不会因此调用 `s
 
 - `index.html`：网页结构，包含视频容器、状态栏、地图选择、地球/海温/盐度视图按钮、复位按钮和连接设置。
 - `src/main.ts`：Pixel Streaming 初始化、消息协议、状态回执、相机/触摸手势处理。
+- `src/cameraInput.ts`：视频内容矩形、双击判定、相邻增量合并和协议分包。超出每包 4 步的部分继续发，反向操作保持顺序。
 - `src/controlDrawer.ts` 负责控制栏的展开、收起和拉手拖动。
 - `src/style.css`：Pad 与桌面网页样式。
 - `vite.config.ts`：开发和预览服务器监听地址及端口。
@@ -133,13 +136,14 @@ Pad 使用 `viewId` 选择并高亮“海温”按钮；它不会因此调用 `s
 
 建议每次只改一个行为，保存后先运行 `npm run build` 看 TypeScript 是否仍通过，再在浏览器测试。
 
-- **调整拖动灵敏度**：打开 `src/main.ts`，找到 `gestureDelta`。它按视频容器的宽/高，把像素位移换算成 `[-1,1]`。函数最后的系数 `2` 控制灵敏度；调大后同样的拖动产生更大的协议值，调小则更细腻。协议和 UE 端都限制输入范围，不要移除 `clamp`。
+- **调整拖动灵敏度**：只在 UE 的 `UEarthCameraInput` 调整。Pad 按视频原始比例和实际 `object-fit` 还原完整画面，再按宽高归一化，不附加速度系数。视频样式保持 `object-position: center`。
 - **调整旋转、平移手势**：在 `src/main.ts` 找 `pointerdown` 和 `pointermove` 事件处理。鼠标左键或单指对应 `camera.rotate`；右键或两指中心移动对应 `camera.pan`。普通屏幕坐标中 `clientY` 向下增大，当前 `deltaY` 保持这个定义，俯仰方向由 UE 端负责解释，不要两端同时改符号。
-- **调整捏合和滚轮缩放**：双指距离变化在 `pointermove` 里进入 `queueZoom`；滚轮在 `wheel` 事件处理器里累计。累计到 80 像素发送一个缩放步。发送的正数 `steps` 表示放大、负数表示缩小，与 `PROTOCOL.md` 一致。
-- **调整请求合并和超时**：`queueCamera`、`queueZoom`、`flushCameraQueue` 负责在上一条命令没有回执时合并操作；`send` 负责唯一 `requestId`、发送、等待响应和 5 秒超时。不要去掉 requestId 匹配，否则并发回执可能被误认为别的操作结果。
+- **捏合和滚轮缩放**：`queueZoom` 只接收相对步数。滚轮按 100 CSS 像素、3 行或 1 页折算一步。正数放大、负数缩小。Earth 改变臂长，FOV 不代表缩放倍率。
+- **请求合并和超时**：`enqueue` 和 `drain` 按顺序发送，间隔至少 36 毫秒。`send` 负责唯一 `requestId`、等待响应和 5 秒超时。仅对明确的 `rate_limited` 用新 ID 重试，超时不重放。
 - **修改默认信令服务地址**：`src/main.ts` 底部的 `defaultUrl` 由当前网页主机和 Player 端口 `80` 生成。只需连接另一台机器时，优先在页面“连接设置”填地址，或使用 `?ss=`，不要把某台电脑的固定 IP 写进源码。UE streamer 的 `8888` 与浏览器 Player 的 `80` 用途不同。
 - **修改页面标题、操作提示文字和控件**：结构和可见中文主要在 `index.html`。比如手势提示段落在 `.gesture-section`，状态文本有 `connection-label`、`state-badge` 等 id。修改后确认移动端不挤压或遮挡视频。
 - **增加或修改 UE 数据视图选项**：`index.html` 中的按钮使用 `data-view-id`；`src/main.ts` 会发送 `view.set`。每个 ID 必须与 UE 白名单完全一致；网页只根据 UE 返回的 `state.viewId` 设置按钮高亮，并且只在 UE 明确回传 `viewAvailable: true` 时启用这些按钮。
+- **侧栏背景透明度**：在 `src/style.css` 的 `:root` 中调整 `--glass: rgb(13 26 30 / 74%)`。百分比越低，背景越透明；侧栏和拉手共用这个值，文字、按钮不受影响。
 - **修改颜色、间距、字体和移动端布局**：在 `src/style.css` 改样式；Pad 断点在 `max-width:700px`，横屏矮窗口规则在 `orientation:landscape` 媒体查询里。
 - **理解 UE 如何反馈状态**：`onReply` 负责 JSON 解析和 requestId 对应，`updateState` 只把 UE 返回的状态显示出来。真正的相机和场景数据在 UE 端；不要在网页上直接伪造“已同步”或自行保存一套权威视角。
 

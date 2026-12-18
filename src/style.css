@@ -6,7 +6,8 @@
   --accent: #5be1c6;
   --muted: #a9bdc3;
   --line: rgb(199 232 238 / 16%);
-  --glass: rgb(13 26 30 / 81%);
+  /* 侧栏和拉手的背景不透明度：百分比越小，视频越清晰；不影响文字和图标。 */
+  --glass: rgb(13 26 30 / 60%);
   --handle-width: 44px;
   --drawer-width: min(350px + env(safe-area-inset-right), 100% - var(--handle-width) - env(safe-area-inset-left));
 }

@@ -3,6 +3,7 @@ import { Config, Flags, PixelStreaming, TextParameters } from '@epicgames-ps/lib
 import { classifyTwoFingerGesture, gestureForRemainingPointer, type TwoFingerGestureMode } from './twoFingerGesture';
 import { createRequestId } from './requestId';
 import { initControlDrawer } from './controlDrawer';
+import { CommandQueue, DoubleTap, contentRect, videoUV, type Command, type Point } from './cameraInput';
 
 // 这些类型描述 UE 回传给网页的权威状态，以及 Pixel Streaming 通道上的协议消息。
 type CameraState = { location: number[]; rotation: number[]; fov: number };
@@ -10,7 +11,6 @@ type UEState = { sceneId: string; viewId?: string; viewAvailable?: boolean; came
 type UEReply = { version: 1; type: string; requestId?: string; success?: boolean; message?: string; state?: UEState; payload?: UEState };
 type Pending = { resolve: (reply: UEReply) => void; timer: number };
 type CameraCommand = 'camera.rotate' | 'camera.pan';
-type Point = { x: number; y: number };
 
 // 页面不依赖框架；通过固定 id 取得 HTML 控件，便于从 index.html 找到对应元素。
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -50,8 +50,10 @@ function debugLogThrottled(message: string, details: unknown, lastLoggedAt: numb
   return lastLoggedAt;
 }
 
-// 正在发送的请求只允许一个；此队列把高频拖动/滚轮变化合并，等 UE 回执后继续发送。
-let queuedCamera: { type: CameraCommand; deltaX: number; deltaY: number } | undefined;
+const taps = new DoubleTap();
+let queue = new CommandQueue();
+let draining = false;
+let nextSendAt = 0;
 // Pointer Events 同时处理鼠标和触摸屏。双指手势需要保存当前指针位置。
 let activePointers = new Map<number, Point & { pointerType: string; button: number }>();
 let mouseGesture: 'rotate' | 'pan' | undefined;
@@ -61,63 +63,57 @@ let pinchZoomBaseline = 0;
 let pinchStartCenter: Point | undefined;
 let pinchCenter: Point | undefined;
 let wheelAccumulator = 0;
-let queuedZoom = 0;
 
-// UE 协议要求相对变化限制在 [-1, 1]；合并多次操作时也要再次限幅。
-function clamp(value: number, min = -1, max = 1) {
-  return Math.max(min, Math.min(max, value));
+function videoRect() {
+  // 视频可能被 cover 裁剪，且转屏或码流尺寸变化后比例会变。每次手势都以当前视频元素为准。
+  const video = streamFrame.querySelector('video');
+  if (!video) return;
+  return contentRect(video.getBoundingClientRect(), video.videoWidth, video.videoHeight, getComputedStyle(video).objectFit);
 }
 
 function queueCamera(type: CameraCommand, deltaX: number, deltaY: number) {
-  if (!connected || !dataChannelOpen || !stream) return;
+  if (!deltaX && !deltaY) return;
   lastGestureDebugAt = debugLogThrottled('camera gesture queued', { type, deltaX, deltaY }, lastGestureDebugAt);
-  const current = queuedCamera;
-  // 连续相同类型的拖动量相加；如果用户在等待回执时切换旋转/平移模式，保留最新模式的手势。
-  if (current && current.type === type) {
-    current.deltaX = clamp(current.deltaX + deltaX);
-    current.deltaY = clamp(current.deltaY + deltaY);
-  } else if (!current) {
-    queuedCamera = { type, deltaX: clamp(deltaX), deltaY: clamp(deltaY) };
-  } else {
-    void flushCameraQueue();
-    queuedCamera = { type, deltaX: clamp(deltaX), deltaY: clamp(deltaY) };
-    return;
-  }
-  // 调用 flushCameraQueue 尝试发送
-  void flushCameraQueue();
+  enqueue({ type, payload: { deltaX, deltaY } });
 }
 
-// 把多个缩放步数合并，避免快速滚轮/捏合造成大量重复网络请求。
 function queueZoom(steps: number) {
+  enqueue({ type: 'camera.zoom', payload: { steps } });
+}
+
+function enqueue(command: Command) {
   if (!connected || !dataChannelOpen || !stream) return;
-  queuedZoom = clamp(queuedZoom + steps, -4, 4);
-  void flushCameraQueue();
+  queue.push(command);
+  void drain();
 }
 
-async function flushCameraQueue() {
-  // pending 表示有一条命令尚未收到 UE 回执，所以此时不并发发送下一条。
-  // 缩放先发送，之后再发送合并后的相机拖动量；send 完成后会再次调用本函数排空队列。
-  if (pending.size > 0 || !connected || (!queuedCamera && queuedZoom === 0)) return;
-  if (queuedZoom !== 0 && pending.size === 0) {
-    const steps = queuedZoom;
-    queuedZoom = 0;
-    await send('camera.zoom', { steps });
-    if (queuedZoom !== 0 || queuedCamera) void flushCameraQueue();
-    return;
+async function drain() {
+  // 同一时间只等待一个回执。连接时的 state.get 也占用通道，查询结束后会主动唤醒此队列。
+  if (draining || pending.size || !connected || !dataChannelOpen) return;
+  draining = true;
+  try {
+    while (queue.length && connected && dataChannelOpen) {
+      const session = queue;
+      let command: Command | undefined;
+      // UE 对写操作有 30 ms 间隔限制，预留 6 ms 调度余量。仅明确拒绝的 rate_limited 才能重试。
+      // 超时意味着执行结果未知，重发可能导致相机多走一步；每次合法重试由 send 分配新 requestId。
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const delay = nextSendAt - performance.now();
+        if (delay > 0) await new Promise(resolve => window.setTimeout(resolve, delay));
+        // 等待期间如果断线、切换场景或复位，旧队列会被替换，不能把旧画面的输入发给新场景。
+        if (session !== queue || pending.size) break;
+        command ??= session.take();
+        if (!command) break;
+        nextSendAt = performance.now() + 36;
+        const reply = await send(command.type, command.payload);
+        if (reply?.message !== 'rate_limited' || reply.success) break;
+        nextSendAt = performance.now() + 36;
+      }
+      if (pending.size) break;
+    }
+  } finally {
+    draining = false;
   }
-  if (pending.size > 0 || !connected) return;
-  if (!queuedCamera) return;
-  const command = queuedCamera;
-  queuedCamera = undefined;
-  // 最终调用 send 
-  await send(command.type, { deltaX: command.deltaX, deltaY: command.deltaY });
-  if (queuedCamera || queuedZoom !== 0) void flushCameraQueue();
-}
-
-// 将屏幕像素距离换算成归一化相对值。屏幕坐标约定是 X 向右为正、Y 向下为正；
-// deltaY 原样发给 UE，俯仰方向由 UE 相机适配层解释，前后端不能重复翻转。
-function gestureDelta(delta: number, size: number) {
-  return clamp((delta / Math.max(size, 1)) * 2);
 }
 
 function pointerPair() {
@@ -180,8 +176,8 @@ function resetGestureInput() {
   }
   activePointers.clear();
   mouseGesture = undefined;
-  queuedCamera = undefined;
-  queuedZoom = 0;
+  taps.cancel();
+  queue = new CommandQueue();
   wheelAccumulator = 0;
   resetTwoFingerGesture();
 }
@@ -399,6 +395,7 @@ function requestConnectionState() {
   debugLog('requesting UE state after data channel opened');
   void send('state.get', {}).then(() => {
     stateRequestedForConnection = false;
+    void drain();
     if (stateSynchronizedForConnection || !connected || !dataChannelOpen || stateRequestAttempts >= 3) return;
     // 状态请求发送失败或 UE 没有回执时最多重试两次，保留 viewAvailable 的权威门控。
     clearStateQueryRetry();
@@ -412,20 +409,7 @@ function requestConnectionState() {
 // 发送一条带唯一 requestId 的协议请求。成功/失败结果必须由 UE 回传；没有回执会在 5 秒后提示超时。
 async function send(type: string, payload: Record<string, unknown>) {
   if (!connected || !dataChannelOpen || !stream) return;
-  if (pending.size > 0) {
-    // 相机操作是高频相对变化，合并排队；复位/切图等离散操作则提示用户等待当前请求。
-    if ((type === 'camera.rotate' || type === 'camera.pan') && typeof payload.deltaX === 'number' && typeof payload.deltaY === 'number') {
-      queueCamera(type, payload.deltaX, payload.deltaY);
-      return;
-    }
-    if (type === 'camera.zoom' && typeof payload.steps === 'number') {
-      queueZoom(payload.steps);
-      return;
-    }
-    operationMessage.textContent = '请等待当前操作完成';
-    operationMessage.dataset.error = 'true';
-    return;
-  }
+  if (pending.size > 0) return;
   let requestId: string;
   try {
     // requestId 用于匹配 UE 回执；每条请求必须唯一，避免 UE 回执被误判为旧请求。
@@ -466,24 +450,28 @@ async function send(type: string, payload: Record<string, unknown>) {
     operationMessage.textContent = result.message || '等待 UE 响应超时';
     operationMessage.dataset.error = 'true';
   }
-  if (queuedCamera || queuedZoom !== 0) void flushCameraQueue();
+  return result;
 }
 
 // HTML 中唯一保留的相机按钮是复位；旋转、平移、缩放由视频区域手势触发。
 function sendStep(button: HTMLElement) {
   const action = button.dataset.action;
   if (action === 'reset') {
-    void send('camera.reset', {});
+    resetGestureInput();
+    enqueue({ type: 'camera.reset', payload: {} });
   }
 }
 
 initControlDrawer();
 document.querySelectorAll<HTMLElement>('[data-action]').forEach((button) => button.addEventListener('click', () => sendStep(button)));
-sceneSelect.addEventListener('change', () => void send('scene.set', { sceneId: sceneSelect.value }));
+sceneSelect.addEventListener('change', () => {
+  resetGestureInput();
+  enqueue({ type: 'scene.set', payload: { sceneId: sceneSelect.value } });
+});
 for (const button of viewButtons) {
   button.addEventListener('click', () => {
     const viewId = button.dataset.viewId;
-    if (viewId) void send('view.set', { viewId });
+    if (viewId) enqueue({ type: 'view.set', payload: { viewId } });
   });
 }
 $('connect').addEventListener('click', connect);
@@ -519,6 +507,15 @@ function endPointer(pointerId: number) {
 streamFrame.addEventListener('contextmenu', (event) => event.preventDefault());
 streamFrame.addEventListener('pointerdown', (event) => {
   if (!connected || !dataChannelOpen || (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2)) return;
+  const rect = videoRect();
+  const point = { x: event.clientX, y: event.clientY };
+  // 只有有效视频内的单指或左键短按才可能组成双击。双指捏合、右键平移都取消候选点击。
+  if (!rect || !videoUV(rect, point)) {
+    taps.cancel();
+    return;
+  }
+  if (!activePointers.size && event.button === 0) taps.begin(point, event.pointerType, event.timeStamp);
+  else taps.cancel();
   event.preventDefault();
   try {
     streamFrame.setPointerCapture(event.pointerId);
@@ -557,7 +554,8 @@ streamFrame.addEventListener('pointermove', (event) => {
   if (!previous || !connected || !dataChannelOpen) return;
   event.preventDefault();
   activePointers.set(event.pointerId, { ...previous, x: event.clientX, y: event.clientY });
-  const rect = streamFrame.getBoundingClientRect();
+  const rect = videoRect();
+  if (!rect) return;
   const currentMetrics = pairMetrics();
   if (previous.pointerType === 'touch' && currentMetrics && activePointers.size >= 2) {
     // 双指手势识别
@@ -581,6 +579,7 @@ streamFrame.addEventListener('pointermove', (event) => {
     if (twoFingerMode === 'zoom') {
       // 双指间距达到一档阈值才缩放，避免自然抖动频繁触发；捏合方向与缩放步保持一致。
       const stepPixels = Math.max(18, pinchStartDistance * 0.12);
+      // 基准只记录这次手势已消耗的指距，未满一步的余数留给下一次移动。它不是相机倍率。
       let distanceDelta = currentMetrics.distance - pinchZoomBaseline;
       while (Math.abs(distanceDelta) >= stepPixels) {
         const step = distanceDelta > 0 ? 1 : -1;
@@ -590,25 +589,27 @@ streamFrame.addEventListener('pointermove', (event) => {
       }
     } else if (twoFingerMode === 'pan' && pinchCenter) {
       // 双指平移
-      queueCamera('camera.pan', gestureDelta(currentMetrics.center.x - pinchCenter.x, rect.width), gestureDelta(currentMetrics.center.y - pinchCenter.y, rect.height));
+      queueCamera('camera.pan', (currentMetrics.center.x - pinchCenter.x) / rect.width, (currentMetrics.center.y - pinchCenter.y) / rect.height);
       pinchCenter = currentMetrics.center;
     }
     return;
   }
-  // 跳过了前面的双指识别，则判断为单指手势
-  const deltaX = gestureDelta(event.clientX - previous.x, rect.width);
-  // 鼠标左键或单指发送旋转；右键发送平移。deltaY 是屏幕方向的原始变化量。
-  const deltaY = gestureDelta(event.clientY - previous.y, rect.height);
-  // 如果鼠标或单指没有移动，则不发送命令，避免 UE 端收到无效操作。
-  if (!deltaX && !deltaY) return;
-  // 鼠标或单指手势发送旋转或平移命令
-  queueCamera(mouseGesture === 'pan' ? 'camera.pan' : 'camera.rotate', deltaX, deltaY);
+  const origin = taps.dragOrigin({ x: event.clientX, y: event.clientY }, previous);
+  if (!origin) return;
+  queueCamera(mouseGesture === 'pan' ? 'camera.pan' : 'camera.rotate',
+    (event.clientX - origin.x) / rect.width, (event.clientY - origin.y) / rect.height);
 });
 
 for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {
   streamFrame.addEventListener(eventName, (event) => {
     const pointerEvent = event as PointerEvent;
     if (!activePointers.has(pointerEvent.pointerId)) return;
+    const point = { x: pointerEvent.clientX, y: pointerEvent.clientY };
+    const rect = videoRect();
+    const uv = rect && videoUV(rect, point);
+    // 浏览器取消触点或意外丢失捕获时不能触发点选；合法双击只发 UV，地心和朝向均由 UE 计算。
+    if (eventName !== 'pointerup' || !uv || activePointers.size !== 1) taps.cancel();
+    else if (taps.end(point, event.timeStamp)) enqueue({ type: 'camera.focus', payload: uv });
     debugLog(eventName, {
       pointerId: pointerEvent.pointerId,
       pointerType: pointerEvent.pointerType,
@@ -621,10 +622,11 @@ for (const eventName of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 streamFrame.addEventListener('wheel', (event) => {
   if (!connected || !dataChannelOpen) return;
   event.preventDefault();
-  wheelAccumulator += event.deltaY;
-  while (Math.abs(wheelAccumulator) >= 80) {
-    // 将不同鼠标滚轮步长统一为每 80 像素一个协议缩放步。
-    queueZoom(wheelAccumulator > 0 ? -1 : 1);
-    wheelAccumulator += wheelAccumulator > 0 ? -80 : 80;
-  }
+  taps.cancel();
+  // 统一像素、行、页三种滚轮单位。触控板的小数位移先累计，凑满一档才发给 UE。
+  const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 100 / 3 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 100 : 1;
+  wheelAccumulator -= event.deltaY * unit;
+  const steps = Math.trunc(wheelAccumulator / 100);
+  if (steps) queueZoom(steps);
+  wheelAccumulator -= steps * 100;
 }, { passive: false });
